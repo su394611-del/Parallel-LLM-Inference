@@ -30,6 +30,7 @@
 <link rel="stylesheet" href="ai-lab-home-navigation.css">
 <meta property="og:site_name" content="Sudhanshu Shukla's AI Lab">
 <!-- ailab:head:start --><script defer src="/assets/vue-3.5.13.global.prod.js"></script><link rel="stylesheet" href="/assets/ailab-chrome.css?v=20261223-p16"><script src="/assets/ailab-chrome.js?v=20261223-p16" defer></script><script defer src="/assets/privacy.js?v=20261124-consent2"></script><link rel="alternate" type="application/rss+xml" title="Sudhanshu Shukla’s AI Lab" href="https://su394611-del.github.io/feed.xml"><!-- ailab:head:end -->
+<link rel="stylesheet" href="/assets/diagrams/diagrams.css?v=20261230-1">
 </head>
 <body id="top">
 <a class="skip" href="#main">Skip to content</a>
@@ -81,7 +82,86 @@
 <div class="step"><b>03</b><div><h3>Initialize workers</h3><p>Spawn processes with a device assignment. Model loading is serialized to reduce simultaneous memory and download spikes.</p></div></div>
 <div class="step"><b>04</b><div><h3>Generate and collect</h3><p>Each worker produces a classification string and returns its batch output. The coordinator validates batch completeness.</p></div></div>
 <div class="step"><b>05</b><div><h3>Reassemble and measure</h3><p>Write outputs in the original order and report throughput, initialization timing and worker-level counts.</p></div></div>
-</div></div><div class="callout"><strong>Parallelism model:</strong> This is independent-worker, data-parallel <em>inference</em>—not <code>DistributedDataParallel</code> training, tensor parallelism, or pooled GPU memory. Every selected GPU must fit the complete model and its inference buffers.</div></div></section>
+</div></div>
+<!-- diagrams:start · from the project wiki, by su394611-del.github.io/tools/diagrams/build.py -->
+<div class="dia-set" v-pre>
+<h3 class="dia-heading">Interactive diagrams</h3>
+<p class="dia-lead">Zoom in, drag around, or select a box to see what it connects to. More in the <a href="https://github.com/su394611-del/Parallel-LLM-Inference/wiki" target="_blank" rel="noopener noreferrer">project wiki</a>.</p>
+<div class="dia-tabs" role="tablist" aria-label="Diagrams" hidden><button type="button" role="tab" id="dia-tab-1" aria-controls="dia-panel-1">System</button><button type="button" role="tab" id="dia-tab-2" aria-controls="dia-panel-2">One model per GPU</button><button type="button" role="tab" id="dia-tab-3" aria-controls="dia-panel-3">Run sequence</button></div>
+<div class="dia-panel" id="dia-panel-1" role="tabpanel" aria-labelledby="dia-tab-1">
+<p class="dia-cap">The path from input records to ordered output through two workers.</p>
+<div class="dia" tabindex="0" role="region" aria-label="Diagram: System"><pre class="mermaid" data-label="System diagram" data-w="540" data-h="1126">
+flowchart TB
+    A[&quot;CLI arguments + JSONL input&quot;] --&gt; B[&quot;Validate records / text-field&quot;]
+    B --&gt; C[&quot;Compute length-ranked batch indices&quot;]
+    C --&gt; D[&quot;Multiprocessing spawn context&quot;]
+    D --&gt; E[&quot;Task queue + result queue + load lock + go event&quot;]
+    E --&gt; W0[&quot;Worker 0 - GPU 0 or CPU&quot;]
+    E --&gt; W1[&quot;Worker 1 - GPU 1 or CPU&quot;]
+    W0 --&gt; O[&quot;Results queue: IDs, answers, token counts&quot;]
+    W1 --&gt; O
+    O --&gt; M[&quot;Parent maps outputs to original indices&quot;]
+    M --&gt; N[&quot;Normalize one-word sentiment labels&quot;]
+    N --&gt; P[&quot;Write results JSONL + optional accuracy&quot;]
+</pre></div>
+</div>
+<div class="dia-panel" id="dia-panel-2" role="tabpanel" aria-labelledby="dia-tab-2">
+<p class="dia-cap">Each GPU holds a complete copy of the model in its own memory.</p>
+<div class="dia" tabindex="0" role="region" aria-label="Diagram: One model per GPU"><pre class="mermaid" data-label="One model per GPU diagram" data-w="665" data-h="631">
+flowchart TB
+    P[&quot;Host parent + input batch queue&quot;] --&gt; G0[&quot;Spawn worker 0&quot;]
+    P --&gt; G1[&quot;Spawn worker 1&quot;]
+    subgraph GPU0[&quot;GPU 0 - independent memory&quot;]
+      G0 --&gt; M0[&quot;Full Qwen model replica&quot;]
+      M0 --&gt; B0[&quot;Tokenize / generate batch&quot;]
+    end
+    subgraph GPU1[&quot;GPU 1 - independent memory&quot;]
+      G1 --&gt; M1[&quot;Full Qwen model replica&quot;]
+      M1 --&gt; B1[&quot;Tokenize / generate batch&quot;]
+    end
+    B0 --&gt; R[&quot;Parent result collector&quot;]
+    B1 --&gt; R
+    R --&gt; O[&quot;Ordered JSONL output&quot;]
+</pre></div>
+</div>
+<div class="dia-panel" id="dia-panel-3" role="tabpanel" aria-labelledby="dia-tab-3">
+<p class="dia-cap">How the parent process, queues and workers cooperate during a run.</p>
+<div class="dia" tabindex="0" role="region" aria-label="Diagram: Run sequence"><pre class="mermaid" data-label="Run sequence diagram" data-w="1976" data-h="1301">
+sequenceDiagram
+    autonumber
+    actor User
+    participant Parent as Parent / main()
+    participant Task as Task Queue
+    participant W0 as Worker 0
+    participant W1 as Worker 1
+    participant Result as Result Queue
+    participant FS as Output JSONL
+    User-&gt;&gt;Parent: --input reviews.jsonl --devices cuda:0 cuda:1
+    Parent-&gt;&gt;Parent: read_jsonl, validate, sort, form batches
+    Parent-&gt;&gt;W0: spawn + load model replica
+    Parent-&gt;&gt;W1: spawn + load model replica
+    W0--&gt;&gt;Result: ready
+    W1--&gt;&gt;Result: ready
+    Parent-&gt;&gt;Parent: await all ready, set go_event
+    Parent-&gt;&gt;Task: enqueue batches + one sentinel per worker
+    par parallel processing
+      W0-&gt;&gt;Task: get batch
+      W0-&gt;&gt;W0: generate_batch or mock_generate
+      W0--&gt;&gt;Result: batch(ids, outputs, token_count)
+    and
+      W1-&gt;&gt;Task: get batch
+      W1-&gt;&gt;W1: generate_batch or mock_generate
+      W1--&gt;&gt;Result: batch(ids, outputs, token_count)
+    end
+    Parent-&gt;&gt;Result: receive until every row accounted for
+    Parent-&gt;&gt;Parent: restore original input order
+    Parent-&gt;&gt;FS: write llm_output + predicted_label
+    Parent--&gt;&gt;User: throughput / optional accuracy
+</pre></div>
+</div>
+</div>
+<!-- diagrams:end -->
+<div class="callout"><strong>Parallelism model:</strong> This is independent-worker, data-parallel <em>inference</em>—not <code>DistributedDataParallel</code> training, tensor parallelism, or pooled GPU memory. Every selected GPU must fit the complete model and its inference buffers.</div></div></section>
 <section id="modes" class="section"><div class="shell"><div class="section-heading"><div class="kicker">Execution strategies</div><h2 class="section-title">One orchestration engine. Two practical execution paths.</h2><p class="section-description">Start with the offline process test to verify the data path, then select real Qwen inference when the model weights and supported hardware are available.</p></div>
 <div class="twocol"><article class="mode-card"><span class="mode-tag">MODE A · OFFLINE PIPELINE</span><h3>CPU mock workers</h3><p>Runs the actual multiprocessing and JSONL workflow with a deterministic keyword-based sentiment heuristic. It does not initialize an LLM and is suitable for validating orchestration independently of model downloads.</p><ul><li>Two or more <code>cpu</code> worker slots</li><li>Queueing, batching and stable output ordering</li><li>Input/output JSONL validation</li><li>Not an LLM-quality or model-speed benchmark</li></ul></article>
 <article class="mode-card"><span class="mode-tag purple">MODE B · PRETRAINED MODEL</span><h3>Qwen2.5 generation</h3><p>Loads Qwen2.5-0.5B-Instruct as a causal language model on each selected device. A constrained prompt requests a single sentiment label; output is normalized only if it matches the expected format.</p><ul><li>Single CUDA GPU or independent multi-GPU workers</li><li>Chat templates, left-padding and greedy decoding</li><li>Configurable batch and token limits</li><li>Separate load and inference timing</li></ul></article></div>
@@ -141,5 +221,7 @@ py -3.12 -m venv .venv
 <script src="page-behavior.js"></script>
 <script src="contact-frame.js"></script>
 
+<script defer src="/assets/diagrams/view.js?v=20261230-1"></script>
+<script defer src="/assets/diagrams/diagrams.js?v=20261230-1"></script>
 </body>
 </html>
